@@ -1,0 +1,135 @@
+# Full 5-Microservice EU Cloud Build Pipeline: Test -> 8-Eval Gate -> Artifact Registry -> Cloud Run (europe-west1)
+substitutions:
+  _REGION: europe-west1
+  _AR_REPO: ecom-support
+  _ENV: prod
+
+steps:
+  - name: "python:3.12-slim"
+    id: "unit-tests-and-redteam-evals"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        pip install -r requirements.txt
+        pytest -q
+        python evals/run_evals.py
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-web-bff"
+    args:
+      - "build"
+      - "--build-arg"
+      - "SERVICE_APP=services.web_bff.app:app"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/web-bff:${SHORT_SHA}"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-support-agent"
+    args:
+      - "build"
+      - "--build-arg"
+      - "SERVICE_APP=services.support_agent.app:app"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/support-agent:${SHORT_SHA}"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-orders-gateway"
+    args:
+      - "build"
+      - "--build-arg"
+      - "SERVICE_APP=services.orders_gateway.app:app"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/orders-gateway:${SHORT_SHA}"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-ingestion"
+    args:
+      - "build"
+      - "--build-arg"
+      - "SERVICE_APP=services.ingestion.app:app"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingestion-service:${SHORT_SHA}"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-hitl-worker"
+    args:
+      - "build"
+      - "--build-arg"
+      - "SERVICE_APP=services.hitl_worker.app:app"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/hitl-worker:${SHORT_SHA}"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "push-images"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        for svc in web-bff support-agent orders-gateway ingestion-service hitl-worker; do
+          docker push "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${svc}:${SHORT_SHA}"
+        done
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "deploy-eu-cloud-run-services"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        set -e
+
+        gcloud run deploy orders-gateway \
+          --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/orders-gateway:${SHORT_SHA}" \
+          --region="${_REGION}" \
+          --ingress=internal \
+          --no-allow-unauthenticated \
+          --set-secrets="DATABASE_URL=ecom-cloudsql-app-dsn:latest" \
+          --set-env-vars="PROJECT_ID=${PROJECT_ID},LOCATION=${_REGION},REGION=${_REGION},DLP_LOCATION=${_REGION},USE_MOCK_LLM=false,PUBSUB_HITL_TOPIC=hitl-escalations-${_ENV}"
+
+        gcloud run deploy ingestion-service \
+          --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingestion-service:${SHORT_SHA}" \
+          --region="${_REGION}" \
+          --ingress=internal \
+          --no-allow-unauthenticated \
+          --set-secrets="DATABASE_URL=ecom-cloudsql-app-dsn:latest" \
+          --set-env-vars="PROJECT_ID=${PROJECT_ID},LOCATION=${_REGION},REGION=${_REGION},DLP_LOCATION=${_REGION},GCS_BUCKET_NAME=ecom-support-artifacts-${PROJECT_ID}-${_ENV},USE_MOCK_LLM=false,USE_CLOUD_DLP=true"
+
+        gcloud run deploy support-agent \
+          --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/support-agent:${SHORT_SHA}" \
+          --region="${_REGION}" \
+          --ingress=internal \
+          --no-allow-unauthenticated \
+          --set-secrets="DATABASE_URL=ecom-cloudsql-app-dsn:latest" \
+          --set-env-vars="PROJECT_ID=${PROJECT_ID},LOCATION=${_REGION},REGION=${_REGION},DLP_LOCATION=${_REGION},USE_MOCK_LLM=false,USE_CLOUD_DLP=true,ENABLE_CONTEXT_CACHE=true"
+
+        gcloud run deploy hitl-worker \
+          --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/hitl-worker:${SHORT_SHA}" \
+          --region="${_REGION}" \
+          --ingress=internal \
+          --no-allow-unauthenticated \
+          --set-secrets="DATABASE_URL=ecom-cloudsql-app-dsn:latest" \
+          --set-env-vars="PROJECT_ID=${PROJECT_ID},LOCATION=${_REGION},REGION=${_REGION},DLP_LOCATION=${_REGION},USE_MOCK_LLM=false"
+
+        AGENT_URL=$(gcloud run services describe support-agent --region="${_REGION}" --format="value(status.url)")
+        ORDERS_URL=$(gcloud run services describe orders-gateway --region="${_REGION}" --format="value(status.url)")
+        INGEST_URL=$(gcloud run services describe ingestion-service --region="${_REGION}" --format="value(status.url)")
+        HITL_URL=$(gcloud run services describe hitl-worker --region="${_REGION}" --format="value(status.url)")
+
+        gcloud run deploy web-bff \
+          --image="${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/web-bff:${SHORT_SHA}" \
+          --region="${_REGION}" \
+          --ingress=internal-and-cloud-load-balancing \
+          --set-secrets="JWT_SECRET=ecom-customer-jwt-key:latest,ADMIN_ACCESS_TOKEN=ecom-supervisor-admin-token:latest,DATABASE_URL=ecom-cloudsql-app-dsn:latest" \
+          --set-env-vars="PROJECT_ID=${PROJECT_ID},LOCATION=${_REGION},REGION=${_REGION},DLP_LOCATION=${_REGION},GCS_BUCKET_NAME=ecom-support-artifacts-${PROJECT_ID}-${_ENV},USE_MOCK_LLM=false,ADMIN_BYPASS_DEV_AUTH=false,SUPPORT_AGENT_URL=${AGENT_URL},ORDERS_GATEWAY_URL=${ORDERS_URL},INGESTION_URL=${INGEST_URL},HITL_WORKER_URL=${HITL_URL}"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/web-bff:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/support-agent:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/orders-gateway:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/ingestion-service:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/hitl-worker:${SHORT_SHA}"

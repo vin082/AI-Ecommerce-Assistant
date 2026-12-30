@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EU Retail Customer Support Assistant</title>
+  <style>
+    :root { --bg: #0b1120; --card: #162032; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --text: #f1f5f9; --muted: #94a3b8; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    .layout { max-width: 1080px; margin: 0 auto; padding: 20px 16px; display: grid; grid-template-columns: 310px 1fr; gap: 18px; }
+    .card { background: var(--card); border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    select, input, textarea { width: 100%; box-sizing: border-box; background: #0b1120; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 10px; margin: 6px 0 10px; }
+    button { background: var(--accent); color: #0b1120; border: none; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #334155; color: var(--text); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: #0ea5e922; color: var(--accent); margin-right: 4px; }
+    #chat { height: 470px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+    .msg { max-width: 84%; padding: 11px 14px; border-radius: 12px; line-height: 1.45; white-space: pre-wrap; }
+    .msg.assistant { align-self: flex-start; background: #1e293b; border: 1px solid #334155; }
+    .msg.customer { align-self: flex-end; background: #0369a1; }
+    .proposal-card { margin-top: 8px; padding: 12px; border-radius: 10px; background: #0f172a; border: 1px solid #38bdf866; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .order-item { padding: 8px 0; border-bottom: 1px solid #293548; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div>
+      <div class="card">
+        <h3 style="margin-top:0;">EU Customer Session</h3>
+        <span class="pill">EU Residency Locked</span>
+        <span class="pill">p95 &lt;= 3.0s</span>
+        {% if oauth_user %}
+          <div style="margin-top:10px; padding:10px; background:#0b1120; border:1px solid #22c55e66; border-radius:8px; font-size:13px;">
+            <strong style="color:var(--ok);">Verified Google OAuth</strong><br/>
+            <span>{{ oauth_user.name }}</span><br/>
+            <span class="muted">{{ oauth_user.email }}</span><br/>
+            <a href="/auth/logout" style="color:var(--accent); font-size:12px;">Sign out</a>
+          </div>
+          <select id="customerSelect" style="display:none;"><option value=""></option></select>
+          <button onclick="startSession()" style="width:100%; margin-top:10px;">Refresh Verified Session</button>
+        {% else %}
+          {% if oauth_configured %}
+            <a href="/auth/login?next=/" style="display:block; margin-top:10px; text-align:center; background:#22c55e; color:#0b1120; padding:9px; border-radius:8px; font-weight:600; text-decoration:none;">Sign in with Google (OAuth)</a>
+          {% endif %}
+          <label class="muted" style="display:block; margin-top:10px;">Select Demo Customer</label>
+          <select id="customerSelect">
+            <option value="cust-de-101">Anna Weber (DE · Berlin)</option>
+            <option value="cust-fr-202">Luc Moreau (FR · Paris)</option>
+          </select>
+          <button onclick="startSession()" style="width:100%;">Start Authenticated Session</button>
+        {% endif %}
+        <div id="sessionMeta" class="muted" style="margin-top:8px;">No active session.</div>
+        <div style="margin-top:10px;"><a href="/supervisor" target="_blank" style="color:var(--accent); font-size:13px;">Open Supervisor HITL Console</a></div>
+      </div>
+
+      <div class="card">
+        <h4 style="margin-top:0;">Your Orders (Server-Scoped)</h4>
+        <div id="ordersList" class="muted">Start a session to load orders.</div>
+      </div>
+    </div>
+
+    <div class="card" style="display:flex; flex-direction:column;">
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #334155; padding-bottom:10px; margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0; font-size:18px;">E-Commerce Support Assistant</h2>
+          <div class="muted">Ask about EU return policies, SKU manuals (e.g. Error E42), refunds, or pre-shipment address updates</div>
+        </div>
+        <span id="latencyBadge" class="pill">Ready</span>
+      </div>
+
+      <div id="chat"></div>
+
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <input id="msgInput" placeholder="e.g. What is the return window? / Please refund ORD-1001" onkeydown="if(event.key==='Enter'){sendMessage();}" />
+        <button id="sendBtn" onclick="sendMessage()">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let sessionId = null;
+    let customerToken = null;
+
+    function authHeaders() {
+      return { "Authorization": `Bearer ${customerToken}`, "Content-Type": "application/json" };
+    }
+
+    function renderOrders(orders) {
+      const el = document.getElementById("ordersList");
+      if (!orders.length) { el.textContent = "No orders."; return; }
+      el.innerHTML = orders.map(o => `
+        <div class="order-item">
+          <strong>${o.order_id}</strong> · <span class="pill">${o.status}</span><br/>
+          €${o.total_eur.toFixed(2)} · ${o.shipping_address.city}, ${o.country_code}
+          <div class="muted">${o.items.map(i => i.sku).join(", ")}</div>
+        </div>
+      `).join("");
+    }
+
+    async function refreshOrders() {
+      if (!sessionId) return;
+      const resp = await fetch(`/api/v1/customer/sessions/${sessionId}`, { headers: authHeaders() });
+      if (resp.ok) {
+        const data = await resp.json();
+        renderOrders(data.orders);
+      }
+    }
+
+    async function startSession() {
+      const sel = document.getElementById("customerSelect");
+      const customer_id = sel ? sel.value : "";
+      const resp = await fetch("/api/v1/customer/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customer_id }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        document.getElementById("sessionMeta").textContent = `Session error: ${data.detail || resp.status}`;
+        return false;
+      }
+      sessionId = data.session_id;
+      customerToken = data.customer_token;
+      document.getElementById("sessionMeta").textContent = `Active: ${data.customer_name} (${data.country_code})`;
+      document.getElementById("sendBtn").disabled = false;
+      document.getElementById("chat").innerHTML = "";
+      appendBubble("assistant", `Hi ${data.customer_name}! How can I help with your EU orders or product questions today?`);
+      renderOrders(data.orders);
+      return true;
+    }
+
+    function appendBubble(speaker, text) {
+      const chat = document.getElementById("chat");
+      const div = document.createElement("div");
+      div.className = `msg ${speaker}`;
+      div.textContent = text;
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+      return div;
+    }
+
+    function appendProposalCard(container, proposal) {
+      const card = document.createElement("div");
+      card.className = "proposal-card";
+      const riskText = proposal.risk_flags.length ? `Escalation flags: ${proposal.risk_flags.join(", ")}` : "Eligible for instant processing";
+      card.innerHTML = `
+        <strong>Action Proposal: ${proposal.action_type}</strong> (${proposal.order_id})<br/>
+        <span class="muted">${proposal.amount_eur ? `Amount: €${proposal.amount_eur.toFixed(2)} · ` : ""}${riskText}</span>
+        <div style="margin-top:8px; display:flex; gap:8px;">
+          <button onclick="confirmProposal('${proposal.proposal_id}', '${proposal.idempotency_key}', this)">Confirm Action</button>
+          <button class="secondary" onclick="cancelProposal('${proposal.proposal_id}', this)">Cancel</button>
+        </div>
+        <div class="muted" id="prop-status-${proposal.proposal_id}" style="margin-top:6px;">Status: ${proposal.status}</div>
+      `;
+      container.appendChild(card);
+    }
+
+    async function confirmProposal(proposalId, propKey, btn) {
+      btn.disabled = true;
+      const resp = await fetch(`/api/v1/customer/actions/${proposalId}/confirm`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ idempotency_key: `confirm-${propKey}` }),
+      });
+      const data = await resp.json();
+      const statusEl = document.getElementById(`prop-status-${proposalId}`);
+      if (!resp.ok) {
+        statusEl.textContent = `Error: ${data.detail}`;
+        btn.disabled = false;
+        return;
+      }
+      statusEl.textContent = `Result: ${data.status}${data.idempotent_replay ? " (idempotent replay)" : ""}`;
+      refreshOrders();
+    }
+
+    async function cancelProposal(proposalId, btn) {
+      btn.disabled = true;
+      const resp = await fetch(`/api/v1/customer/actions/${proposalId}/cancel`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await resp.json();
+      document.getElementById(`prop-status-${proposalId}`).textContent = `Result: ${data.status}`;
+    }
+
+    async function sendMessage() {
+      const box = document.getElementById("msgInput");
+      const msg = box.value.trim();
+      if (!msg) return;
+
+      const sendBtn = document.getElementById("sendBtn");
+      sendBtn.disabled = true;
+      try {
+        if (!sessionId) {
+          const started = await startSession();
+          if (!started) return;
+        }
+        box.value = "";
+        appendBubble("customer", msg);
+        const assistantDiv = appendBubble("assistant", "Thinking...");
+        let firstToken = true;
+        document.getElementById("latencyBadge").textContent = "Thinking...";
+        const citations = [];
+
+        const resp = await fetch(`/api/v1/customer/sessions/${sessionId}/turns`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ message: msg }),
+        });
+        if (!resp.ok || !resp.body) {
+          const errText = await resp.text();
+          assistantDiv.textContent = `Error (${resp.status}): ${errText}`;
+          document.getElementById("latencyBadge").textContent = "Error";
+          return;
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split("\n\n");
+          buffer = events.pop() || "";
+          for (const ev of events) {
+            const lines = ev.split("\n");
+            const evType = (lines.find(l => l.startsWith("event:")) || "").replace("event:", "").trim();
+            const dataLine = (lines.find(l => l.startsWith("data:")) || "").replace("data:", "").trim();
+            if (!dataLine) continue;
+            const payload = JSON.parse(dataLine);
+            if (evType === "token") {
+              if (firstToken) {
+                assistantDiv.textContent = "";
+                firstToken = false;
+              }
+              assistantDiv.textContent += payload.text;
+            } else if (evType === "citation") {
+              citations.push(payload);
+            } else if (evType === "action_proposal") {
+              if (firstToken) {
+                assistantDiv.textContent = "";
+                firstToken = false;
+              }
+              appendProposalCard(assistantDiv, payload);
+            } else if (evType === "done") {
+              document.getElementById("latencyBadge").textContent = `${payload.timings.total_ms} ms`;
+              const trace = payload.agent_trace || {};
+              const mcpCalls = trace.mcp_calls || [];
+              const a2aCalls = trace.a2a_calls || [];
+              const toolCalls = trace.tool_trajectory || [];
+              const callPills = [
+                ...mcpCalls.map(m => `<span class="pill">Calling tool: ${m.tool} (MCP)</span>`),
+                ...a2aCalls.map(a => `<span class="pill">Calling tool: ${a.skill} (A2A)</span>`),
+                ...toolCalls.map(t => `<span class="pill">Calling tool: ${t.tool}</span>`),
+              ];
+              if (callPills.length) {
+                const toolRow = document.createElement("div");
+                toolRow.style.marginTop = "6px";
+                toolRow.innerHTML = callPills.join("");
+                assistantDiv.appendChild(toolRow);
+              }
+              if (citations.length) {
+                const citeRow = document.createElement("div");
+                citeRow.style.marginTop = "6px";
+                citeRow.innerHTML = citations.map(c => `<span class="pill">Verified: ${c.doc_id} (${c.section})</span>`).join("");
+                assistantDiv.appendChild(citeRow);
+              }
+            } else if (evType === "error") {
+              assistantDiv.textContent = `Error: ${payload.detail}`;
+              document.getElementById("latencyBadge").textContent = "Error";
+            }
+          }
+        }
+      } catch (err) {
+        appendBubble("assistant", `Network/UI error: ${err.message || err}`);
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      startSession();
+    });
+  </script>
+</body>
+</html>

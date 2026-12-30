@@ -1,0 +1,66 @@
+sources:
+  ecom-postgres:
+    kind: cloud-sql-postgres
+    project: ${PROJECT_ID}
+    region: europe-west1
+    instance: ecom-pg-dev
+    database: ecom_support
+    user: postgres
+    password: ${POSTGRES_PASSWORD}
+
+tools:
+  list-customer-orders:
+    kind: postgres-sql
+    source: ecom-postgres
+    description: List recent orders for a verified customer_id.
+    parameters:
+      - name: customer_id
+        type: string
+        description: Verified customer ID.
+      - name: limit
+        type: integer
+        description: Maximum number of orders to return.
+    statement: |
+      SELECT order_id, status, total_eur, country_code, placed_at, delivered_at
+      FROM orders
+      WHERE customer_id = $1
+      ORDER BY placed_at DESC
+      LIMIT $2;
+
+  lookup-order:
+    kind: postgres-sql
+    source: ecom-postgres
+    description: Look up a specific order scoped to a customer_id.
+    parameters:
+      - name: customer_id
+        type: string
+        description: Verified customer ID.
+      - name: order_id
+        type: string
+        description: Order ID (e.g. ORD-1001).
+    statement: |
+      SELECT order_id, status, total_eur, country_code, shipping_address_json, items_json, placed_at, delivered_at
+      FROM orders
+      WHERE customer_id = $1 AND order_id = UPPER($2);
+
+  search-policies:
+    kind: postgres-sql
+    source: ecom-postgres
+    description: Search active EU Tier-1 store policy chunks by keyword.
+    parameters:
+      - name: query
+        type: string
+        description: Search keyword or phrase.
+    statement: |
+      SELECT doc_id, title, section, version, content
+      FROM knowledge_chunks
+      WHERE active = true
+        AND corpus_tier = 'POLICY_MANUAL'
+        AND content ILIKE '%' || $1 || '%'
+      LIMIT 5;
+
+toolsets:
+  ecom-rep-toolset:
+    - list-customer-orders
+    - lookup-order
+    - search-policies
